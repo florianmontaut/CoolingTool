@@ -35,7 +35,7 @@ jour à chaque résolution ; il peut repartir d'un résultat précédent (start)
 suffit à suivre une source déplacée à la souris en deux ou trois résolutions.
 """
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import numpy as np
@@ -43,7 +43,7 @@ from scipy.optimize import brentq
 
 from . import air
 from .heatsink import Heatsink
-from .solver import Grid, Solution, solve
+from .solver import Grid, Operator, Solution, solve
 
 NATURAL = "naturelle"
 FORCED = "forcée"
@@ -148,6 +148,9 @@ class Result:
     internal_power: float = 0.0     # W cédés à l'intérieur du boîtier (négatif : reçus)
     internal_h: float | None = None     # W/m2.K, côté intérieur (None : sans échange)
     iterations: int = 1         # résolutions du point fixe
+    temperature: np.ndarray | None = None   # (nz, ny, nx), °C, toute la semelle
+    time: float | None = None   # s, régime transitoire : instant de ce résultat
+    stored: float = 0.0         # W stockés dans le métal pendant le dernier pas
 
     @property
     def hottest(self) -> float:
@@ -323,39 +326,21 @@ def simulate(heatsink: Heatsink, length: float, sources, conditions: Conditions,
     warnings = list(calibration.warnings)
     sources = list(sources)
 
-    injected = np.zeros(grid.shape)
-    coverages = []
-    for source in sources:
-        coverage = grid.coverage(*source.bounds)
-        covered = coverage.sum() * grid.cell_area
-        if covered <= 0:
-            raise ValueError(f"la source {source.name} est hors de la semelle")
-        if covered < 0.999 * source.size_x * source.size_y:
-            warnings.append(f"{source.name} dépasse de la semelle : toute sa puissance "
-                            "est reportée sur la partie en contact")
-        injected += source.power * coverage / coverage.sum()
-        coverages.append(coverage)
+    injected, coverages = _inject(grid, sources, warnings)
     # le solveur souffle de y = 0 vers y = longueur : on retourne la semelle si besoin
-    flip = conditions.mode == FORCED and conditions.reversed_flow
+    flip = _flipped(conditions)
     plate = injected[::-1] if flip else injected
     natural = conditions.mode == NATURAL
     rising_air = natural and not conditions.horizontal
 
     # point fixe : h et débit d'air (convection naturelle), échange intérieur
-    h = calibration.h
-    base_h = h * (math.sqrt(air.pressure(conditions.altitude) / air.P_SEA_LEVEL)
-                  if natural else 1.0)
+    base_h = _base_h(calibration, conditions)
     h, rate = base_h, (None if natural else calibration.capacity_rate)
     if natural and start is not None and start.calibration is calibration:
         h, rate = start.h, start.air_rate if rising_air else None
     inside = conditions.internal
-    exposed = np.zeros(grid.shape)
-    if inside is not None:
-        exposed = np.clip(1.0 - sum(coverages, np.zeros(grid.shape)), 0.0, 1.0)
-        exposed = exposed[::-1] if flip else exposed
-    # face intérieure verticale : sa hauteur est la longueur, ou la largeur si les
-    # ailettes sont horizontales
-    height = grid.width if natural and conditions.horizontal else grid.length
+    exposed = _exposed(grid, coverages, conditions)
+    exposed = exposed[::-1] if flip else exposed
     leak = np.zeros(grid.shape)             # W cédés à l'intérieur, par cellule
     h_inside = None
     power = float(injected.sum())
@@ -384,10 +369,7 @@ def simulate(heatsink: Heatsink, length: float, sources, conditions: Conditions,
                         change = 1.0
                     new_rate = updated
         if inside is not None:
-            face = solution.surface
-            mean = float((face * exposed).sum() / exposed.sum()) if exposed.sum() else inside
-            h_inside = internal_coefficient(conditions, mean, height)
-            new_leak = h_inside * grid.cell_area * exposed * (face - inside)
+            new_leak, h_inside = _leak(grid, conditions, solution.surface, exposed)
             change = max(change, float(np.abs(new_leak - leak).sum()) / scale)
         if change <= FIXED_POINT_TOLERANCE:
             converged = True
@@ -396,8 +378,69 @@ def simulate(heatsink: Heatsink, length: float, sources, conditions: Conditions,
     if not converged:
         warnings.append("calcul non convergé : résultat approché")
 
-    surface = solution.surface[::-1] if flip else solution.surface
-    air_out = solution.air_out[::-1] if flip else solution.air_out
+    return _result(solution, flip, sources, coverages, calibration, h, rate, leak,
+                   h_inside, inside, warnings, iterations=iterations)
+
+
+# ====================================================================== outils communs
+def _inject(grid: Grid, sources, warnings: list) -> tuple:
+    """(puissance injectée par cellule (ny, nx), recouvrement de chaque source)."""
+    injected = np.zeros(grid.shape)
+    coverages = []
+    for source in sources:
+        coverage = grid.coverage(*source.bounds)
+        covered = coverage.sum() * grid.cell_area
+        if covered <= 0:
+            raise ValueError(f"la source {source.name} est hors de la semelle")
+        if covered < 0.999 * source.size_x * source.size_y:
+            warnings.append(f"{source.name} dépasse de la semelle : toute sa puissance "
+                            "est reportée sur la partie en contact")
+        injected += source.power * coverage / coverage.sum()
+        coverages.append(coverage)
+    return injected, coverages
+
+
+def _flipped(conditions: Conditions) -> bool:
+    """Air de y = longueur vers y = 0 : le solveur travaille sur la semelle retournée."""
+    return conditions.mode == FORCED and conditions.reversed_flow
+
+
+def _base_h(calibration: Calibration, conditions: Conditions) -> float:
+    """h du calage, corrigé de l'altitude en convection naturelle."""
+    if conditions.mode != NATURAL:
+        return calibration.h
+    return calibration.h * math.sqrt(air.pressure(conditions.altitude) / air.P_SEA_LEVEL)
+
+
+def _exposed(grid: Grid, coverages, conditions: Conditions) -> np.ndarray:
+    """Part de chaque cellule de la face de montage qui voit l'intérieur du boîtier."""
+    if conditions.internal is None:
+        return np.zeros(grid.shape)
+    return np.clip(1.0 - sum(coverages, np.zeros(grid.shape)), 0.0, 1.0)
+
+
+def _inside_height(grid: Grid, conditions: Conditions) -> float:
+    """Face intérieure verticale : hauteur = longueur, ou largeur si ailettes horizontales."""
+    if conditions.mode == NATURAL and conditions.horizontal:
+        return grid.width
+    return grid.length
+
+
+def _leak(grid: Grid, conditions: Conditions, face: np.ndarray, exposed: np.ndarray) -> tuple:
+    """(W cédés à l'intérieur par cellule, h intérieur) pour cette face de montage."""
+    inside = conditions.internal
+    mean = float((face * exposed).sum() / exposed.sum()) if exposed.sum() else inside
+    h_inside = internal_coefficient(conditions, mean, _inside_height(grid, conditions))
+    return h_inside * grid.cell_area * exposed * (face - inside), h_inside
+
+
+def _result(solution: Solution, flip: bool, sources, coverages, calibration, h, rate,
+            leak, h_inside, inside, warnings, **extra) -> Result:
+    """Résultat dans le sens de la semelle (retournée si l'air va de y = longueur à 0)."""
+    def oriented(field):
+        return field[..., ::-1, :] if flip else field
+
+    surface = oriented(solution.surface)
     internal_power = float(leak.sum())
     if inside is not None and internal_power < 0:
         warnings.append(f"intérieur plus chaud que la semelle : le dissipateur en "
@@ -410,9 +453,149 @@ def simulate(heatsink: Heatsink, length: float, sources, conditions: Conditions,
                                     sink_max=float(surface[coverage > 0].max()),
                                     case=case,
                                     junction=case + source.power * source.rth_jc))
-    return Result(grid=grid, surface=surface, air_out=air_out, sources=results,
-                  calibration=calibration, h=h, power=power,
+    return Result(grid=solution.grid, surface=surface, air_out=oriented(solution.air_out),
+                  sources=results, calibration=calibration, h=h,
+                  power=float(sum(s.power for s in sources)),
                   convected=float(solution.convected.sum()),
                   air_outlet=float(solution.air_out[-1].mean()), warnings=warnings,
                   air_rate=rate, internal_power=internal_power, internal_h=h_inside,
-                  iterations=iterations)
+                  temperature=oriented(solution.temperature), **extra)
+
+
+# ====================================================================== transitoire
+MIN_NATURAL_RISE = 1.0          # K : h naturel des premiers instants, semelle encore froide
+OPERATOR_TOLERANCE = 1e-4       # écart relatif de h ou du débit d'air qui fait refactoriser
+                                # (écart de température induit : de l'ordre du centième de K)
+
+
+def layer_capacity(heatsink: Heatsink, grid: Grid) -> np.ndarray:
+    """
+    Capacité thermique d'une cellule de chaque couche de la semelle (J/K, nz valeurs).
+    Les ailettes (masse du profil moins celle de la semelle) sont ramenées sur la couche
+    côté ailettes : leur propre constante de temps (de l'ordre de la minute pour 100 mm
+    d'aluminium) est négligée, de même que leur température plus basse que la semelle.
+    """
+    capacity = np.full(grid.nz, heatsink.density * heatsink.specific_heat
+                       * grid.cell_area * grid.dz)
+    capacity[-1] += (heatsink.fin_mass_per_m * grid.length * heatsink.specific_heat
+                     / (grid.nx * grid.ny))
+    return capacity
+
+
+class Transient:
+    """
+    Régime transitoire, par pas d'Euler implicite (stable quel que soit le pas). Le métal
+    stocke la chaleur ; l'air non : il traverse les ailettes en une fraction de seconde.
+    h, débit d'air (convection naturelle) et échange intérieur sont pris au pas précédent
+    (hypothèse quasi statique) : le pas doit rester petit devant la constante de temps du
+    dissipateur. Conditions et puissances peuvent changer d'un pas à l'autre ;
+    dissipateur, longueur, maillage et position des sources restent les mêmes.
+
+    initial     None : tout à l'ambiante des conditions ; un nombre : température
+                uniforme (°C) ; un Result de simulate (même maillage) : régime établi
+    """
+
+    def __init__(self, heatsink: Heatsink, length: float, sources, conditions: Conditions,
+                 grid: Grid | None = None, initial=None):
+        self.heatsink = heatsink
+        self.length = length
+        self.sources = list(sources)
+        self.conditions = conditions
+        if grid is None:
+            grid = initial.grid if isinstance(initial, Result) else make_grid(heatsink, length)
+        self.grid = grid
+        self.capacity = layer_capacity(heatsink, grid)
+        self.time = 0.0
+        self.notes = []
+        if heatsink.fin_mass_per_m <= 0:
+            self.notes.append(f"{heatsink.name} : masse linéique inconnue, capacité des "
+                              "ailettes ignorée (montée en température trop rapide)")
+        shape = (grid.nz,) + grid.shape
+        self._fins = 0.0                # W cédés à l'air au pas précédent
+        self._operator = None
+        self.result = None
+        if isinstance(initial, Result):
+            if initial.temperature is None or initial.temperature.shape != shape:
+                raise ValueError("régime de départ calculé sur un autre maillage")
+            self.temperature = initial.temperature.copy()
+            self._fins = initial.convected
+            self.result = initial
+        elif initial is None:
+            self.temperature = np.full(shape, float(conditions.ambient))
+        else:
+            self.temperature = np.full(shape, float(initial))
+
+    @property
+    def stored_energy(self) -> float:
+        """Énergie stockée dans le métal au-dessus de 0 °C (J) : sert aux bilans."""
+        return float((self.temperature.sum(axis=(1, 2)) * self.capacity).sum())
+
+    def _operator_for(self, dt: float, h: float, rate: float | None) -> Operator:
+        """Opérateur factorisé du pas : celui du pas précédent tant qu'il convient."""
+        op = self._operator
+        if (op is None or op.dt != dt or (op.capacity_rate is None) != (rate is None)
+                or abs(op.h - h) > OPERATOR_TOLERANCE * h
+                or (rate is not None
+                    and abs(op.capacity_rate - rate) > OPERATOR_TOLERANCE * rate)):
+            op = Operator(self.grid, self.heatsink.conductivity, h, rate,
+                          self.heatsink.y_factor, self.capacity, dt)
+            self._operator = op
+        return op
+
+    def advance(self, dt: float, conditions: Conditions | None = None,
+                powers=None) -> Result:
+        """
+        Avance de dt secondes. conditions : nouvelles conditions à partir de ce pas ;
+        powers : nouvelle puissance de chaque source (W), dans l'ordre des sources.
+        Renvoie le résultat à la fin du pas (Result.time, Result.stored).
+        """
+        if dt <= 0:
+            raise ValueError("pas de temps nul ou négatif")
+        conditions = conditions or self.conditions
+        self.conditions = conditions
+        if powers is not None:
+            if len(powers) != len(self.sources):
+                raise ValueError("une puissance par source attendue")
+            self.sources = [replace(s, power=float(p)) for s, p in zip(self.sources, powers)]
+        grid = self.grid
+        calibration = calibrate(self.heatsink, self.length, conditions)
+        warnings = self.notes + list(calibration.warnings)
+        injected, coverages = _inject(grid, self.sources, warnings)
+        flip = _flipped(conditions)
+
+        def oriented(field):
+            return field[..., ::-1, :] if flip else field
+
+        previous = oriented(self.temperature)
+        plate = oriented(injected)
+        ambient = conditions.ambient
+        natural = conditions.mode == NATURAL
+        # h et débit d'air tirés du pas précédent
+        if natural:
+            # air plus chaud que la semelle (échelon d'ambiante) : même convection,
+            # dans l'autre sens
+            rise = max(abs(float(previous[-1].mean()) - ambient), MIN_NATURAL_RISE)
+            h = (_base_h(calibration, conditions)
+                 * (rise / calibration.mean_rise) ** NATURAL_EXPONENT)
+            rate = (_natural_rate(rise, self._fins, self.heatsink)
+                    if not conditions.horizontal else None)
+        else:
+            h, rate = calibration.h, calibration.capacity_rate
+        # échange intérieur : face de montage du pas précédent
+        leak, h_inside = np.zeros(grid.shape), None
+        if conditions.internal is not None:
+            face = previous[0] + plate / grid.cell_area * grid.dz / (
+                2.0 * self.heatsink.conductivity)
+            leak, h_inside = _leak(grid, conditions, face,
+                                   oriented(_exposed(grid, coverages, conditions)))
+
+        op = self._operator_for(dt, h, rate)
+        solution = op.solve(plate - leak, ambient, previous)
+        stored = op.stored_power(solution.temperature, previous)
+        self.temperature = oriented(solution.temperature)
+        self.time += dt
+        self._fins = float(solution.convected.sum())
+        self.result = _result(solution, flip, self.sources, coverages, calibration, op.h,
+                              op.capacity_rate, leak, h_inside, conditions.internal,
+                              warnings, time=self.time, stored=stored)
+        return self.result

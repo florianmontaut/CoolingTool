@@ -11,7 +11,8 @@ from model.solver import Grid, Solution
 
 
 def solve(grid: Grid, conductivity: float, power: np.ndarray, ambient: float,
-          h: float, capacity_rate: float | None = None, y_factor: float = 1.0) -> Solution:
+          h: float, capacity_rate: float | None = None, y_factor: float = 1.0,
+          capacity=None, dt: float | None = None, previous=None) -> Solution:
     """
     power           (ny, nx), W injectés par cellule sur la face de montage
     ambient         température de l'air à l'entrée (°C)
@@ -20,6 +21,8 @@ def solve(grid: Grid, conductivity: float, power: np.ndarray, ambient: float,
                     None : air à ambient partout
     y_factor        conduction selon y multipliée par ce facteur : les ailettes, continues
                     sur toute la longueur, conduisent la chaleur dans ce sens et pas selon x
+    capacity, dt, previous  pas d'Euler implicite : capacité d'une cellule de chaque couche
+                    (J/K), pas (s), températures précédentes (nz, ny, nx) en °C
     """
     nx, ny, nz = grid.nx, grid.ny, grid.nz
     dx, dy, dz = grid.dx, grid.dy, grid.dz
@@ -49,6 +52,11 @@ def solve(grid: Grid, conductivity: float, power: np.ndarray, ambient: float,
         couple(index[:-1], index[1:], k * dx * dy / dz)
 
     power = np.asarray(power, dtype=float)
+    storage = None
+    if dt is not None:
+        storage = np.broadcast_to(np.asarray(capacity, dtype=float)[:, None, None] / dt,
+                                  index.shape)
+        add(index, index, storage.ravel())
     bottom = index[-1]
     # du centre de la dernière couche à l'air : demi-cellule de métal, puis h
     exchange = grid.cell_area / (dz / (2.0 * k) + 1.0 / h)      # W/K par cellule
@@ -76,6 +84,8 @@ def solve(grid: Grid, conductivity: float, power: np.ndarray, ambient: float,
         add(air[1:], air[:-1], -(1.0 - efficiency))
 
     rhs[index[0].ravel()] += power.ravel()
+    if storage is not None:
+        rhs[index.ravel()] += (storage * np.asarray(previous, dtype=float)).ravel()
     matrix = sparse.coo_matrix((np.concatenate(values),
                                 (np.concatenate(rows), np.concatenate(cols))),
                                shape=(n_total, n_total)).tocsc()

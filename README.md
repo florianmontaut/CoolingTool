@@ -47,6 +47,25 @@ Avec `Conditions(..., internal=85)`, la face de montage non couverte échange av
 l'intérieur du boîtier à 85 °C : `result.internal_power` (W) et `result.internal_ratio`
 donnent la part de chaleur qui y part (négative si l'intérieur est plus chaud).
 
+## Régime transitoire
+
+```python
+from model.simulation import Transient
+
+before = Conditions("naturelle", ambient=50.0)
+start = simulate(heatsink, 0.35, sources, before)         # régime établi de départ
+run = Transient(heatsink, 0.35, sources, before, initial=start)
+hot = Conditions("naturelle", ambient=70.0)
+for _ in range(1800):                       # 30 min au pas d'une seconde
+    result = run.advance(1.0, hot)          # ou powers=[...] : puissances de ce pas
+print(result.time, result.hottest, result.stored)
+```
+
+La semelle et les ailettes stockent la chaleur (masse linéique de la fiche, aluminium
+par défaut). Euler implicite : stable quel que soit le pas, qui doit seulement rester
+petit devant la constante de temps du dissipateur (plusieurs dizaines de minutes en
+convection naturelle).
+
 ## Groupes de sources
 
 Dans l'arborescence, Ctrl+clic sur plusieurs sources puis « Grouper » (Ctrl+G). Sur la

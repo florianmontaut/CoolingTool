@@ -32,11 +32,16 @@ Dépôt : https://github.com/florianmontaut/CoolingTool (branche `main`).
     l'épaisseur), anisotrope (`y_factor` : apport des ailettes selon la longueur),
     échange côté ailettes, échauffement de l'air canal par canal.
     Transformée en cosinus selon x + systèmes bande : 5 à 30 ms par calcul.
+    `Operator` : problème assemblé et factorisé (LAPACK gbtrf) mode par mode, avec en
+    option un terme de stockage (capacité par couche, pas d'Euler implicite) ; un pas de
+    temps coûte environ 3 ms en reprenant la factorisation.
   - `simulation.py` : `Conditions`, `Source`, `calibrate` (h tiré de la fiche),
     `simulate` (températures de semelle, de boîtier, de jonction, marges, part de la
-    puissance cédée à l'intérieur du boîtier).
+    puissance cédée à l'intérieur du boîtier). `Transient` : régime transitoire pas à pas
+    (`advance(dt, conditions, powers)`), départ à l'ambiante ou d'un régime établi.
   - `heatsink.py`, `curves.py`, `library.py` : fiches de dissipateurs (catalogue ou
-    mesure) et leurs courbes de correction (JSON).
+    mesure) et leurs courbes de correction (JSON). Masse volumique et chaleur massique
+    facultatives (aluminium par défaut : 2 700 kg/m³, 900 J/kg·K).
   - `air.py` : masse volumique, pression selon l'altitude ; convection naturelle d'une
     plaque verticale (Churchill et Chu) et rayonnement, pour la face intérieure.
   - `analytic.py` : série de Fourier de l'épanouissement, référence des tests.
@@ -175,11 +180,18 @@ Dépôt : https://github.com/florianmontaut/CoolingTool (branche `main`).
   composants, cartes et câbles devant la face gênent la convection ; le rayonnement suppose
   des parois à la température interne.
 - Groupes et face intérieure : vus seulement en tests et en capture sans écran.
+- Transitoire : validé contre le régime permanent et des cas analytiques seulement,
+  aucun enregistrement d'essai. Capacité des ailettes ramenée sur la couche côté
+  ailettes (leur constante de temps propre et leur température plus basse sont
+  négligées) ; h et débit d'air quasi statiques (pris au pas précédent).
 
 ## Limites connues
 
-- Régime permanent seulement. Pour un transitoire (surcharge, essai d'arrêt en tunnel),
-  il faudra un calcul lancé à part, dans un thread, avec progression et annulation.
+- Transitoire sans interface ni scénario pour l'instant (étape 1 : capacités et solveur
+  pas à pas). À venir : scénario par phases (arrêt en tunnel), export CSV pour
+  GLviewer, Zth des modules (Foster ajusté dans ParamDigitizer), calcul dans un thread.
+- Transitoire en convection naturelle : h change à chaque pas, donc l'opérateur est
+  refactorisé presque à chaque pas (environ 8 ms) ; 30 min au pas d'1 s : 15 s.
 - Échange intérieur par la face de montage seulement : ni le dessus des boîtiers, ni
   les barres de puissance, ni le circuit imprimé (souvent les fuites les plus fortes).
 - Les étiquettes de sources voisines se chevauchent sur la scène.

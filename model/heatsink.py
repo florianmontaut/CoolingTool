@@ -12,6 +12,7 @@ from .curves import CurveSet
 
 FORMAT = "CoolingTool dissipateur v1"
 ALUMINIUM_DENSITY = 2700.0      # kg/m3
+ALUMINIUM_SPECIFIC_HEAT = 900.0     # J/(kg.K), alliages 6060 / 6063
 DEFAULT_NATURAL_AIR_RATIO = 0.35
 
 
@@ -36,6 +37,8 @@ class Heatsink:
     # convection naturelle : échauffement de l'air en haut des ailettes rapporté à
     # l'échauffement moyen de la semelle
     natural_air_ratio: float = DEFAULT_NATURAL_AIR_RATIO
+    density: float = ALUMINIUM_DENSITY              # kg/m3
+    specific_heat: float = ALUMINIUM_SPECIFIC_HEAT  # J/(kg.K), régime transitoire
     origin: str = "catalogue"   # catalogue ou mesure
     source: str = ""
     notes: str = ""
@@ -54,7 +57,20 @@ class Heatsink:
     @property
     def metal_area(self) -> float:
         """Section de métal du profil (m2), tirée de la masse linéique ; 0 si inconnue."""
-        return self.mass_per_m / ALUMINIUM_DENSITY
+        return self.mass_per_m / self.density
+
+    @property
+    def base_mass_per_m(self) -> float:
+        """Masse linéique de la semelle seule (kg/m)."""
+        return self.width * self.base * self.density
+
+    @property
+    def fin_mass_per_m(self) -> float:
+        """
+        Masse linéique des ailettes (kg/m) : masse du profil moins celle de la semelle ;
+        0 si la masse linéique n'est pas renseignée.
+        """
+        return max(0.0, self.mass_per_m - self.base_mass_per_m)
 
     @property
     def y_factor(self) -> float:
@@ -82,6 +98,8 @@ class Heatsink:
             air_window=data.get("air_window_mm2", 0.0) / 1e6,
             anodised=bool(data.get("anodised", False)),
             natural_air_ratio=data.get("natural_air_ratio", DEFAULT_NATURAL_AIR_RATIO),
+            density=data.get("density_kg_m3", ALUMINIUM_DENSITY),
+            specific_heat=data.get("specific_heat_J_kgK", ALUMINIUM_SPECIFIC_HEAT),
             conductivity=data["conductivity_W_mK"],
             rth_length=rth["length_mm"] / 1000.0,
             rth_natural=rth["natural_K_W"],
