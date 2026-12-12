@@ -66,6 +66,16 @@ par défaut). Euler implicite : stable quel que soit le pas, qui doit seulement 
 petit devant la constante de temps du dissipateur (plusieurs dizaines de minutes en
 convection naturelle).
 
+Scénario par phases, par exemple le cycle d'essai B de l'EN 50155 (classe ST1) :
+
+```python
+from model.scenario import en50155_cycle_b, run_scenario
+
+cycle = en50155_cycle_b(t_test=70.0, surface_limit=110.0)   # powered_ramp=True : plus sévère
+result = run_scenario(heatsink, 0.35, sources, Conditions("naturelle"), cycle)
+print(result.peak, result.peak_time, result.surface_margin, result.passed)
+```
+
 ## Groupes de sources
 
 Dans l'arborescence, Ctrl+clic sur plusieurs sources puis « Grouper » (Ctrl+G). Sur la

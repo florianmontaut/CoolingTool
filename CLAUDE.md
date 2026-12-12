@@ -39,6 +39,10 @@ Dépôt : https://github.com/florianmontaut/CoolingTool (branche `main`).
     `simulate` (températures de semelle, de boîtier, de jonction, marges, part de la
     puissance cédée à l'intérieur du boîtier). `Transient` : régime transitoire pas à pas
     (`advance(dt, conditions, powers)`), départ à l'ambiante ou d'un régime établi.
+  - `scenario.py` : `Phase` (durée, ambiante en palier ou rampe, facteur de puissance,
+    mode), `Scenario`, `run_scenario` (part d'un régime établi, séries temporelles,
+    maximum de semelle et des jonctions, marges, progression et interruption),
+    préréglage `en50155_cycle_b` (T_test choisi par l'utilisateur selon sa classe OTx).
   - `heatsink.py`, `curves.py`, `library.py` : fiches de dissipateurs (catalogue ou
     mesure) et leurs courbes de correction (JSON). Masse volumique et chaleur massique
     facultatives (aluminium par défaut : 2 700 kg/m³, 900 J/kg·K).
@@ -187,9 +191,19 @@ Dépôt : https://github.com/florianmontaut/CoolingTool (branche `main`).
 
 ## Limites connues
 
-- Transitoire sans interface ni scénario pour l'instant (étape 1 : capacités et solveur
-  pas à pas). À venir : scénario par phases (arrêt en tunnel), export CSV pour
-  GLviewer, Zth des modules (Foster ajusté dans ParamDigitizer), calcul dans un thread.
+- Transitoire sans interface pour l'instant (étapes 1 et 2 : solveur pas à pas,
+  scénarios). À venir : export CSV pour GLviewer et import d'enregistrements, sondes sur
+  la scène, Zth des modules (Foster ajusté dans ParamDigitizer), interface (éditeur de
+  phases, courbes, calcul dans un thread), classe H2 (tunnel : saut de 30 K sous
+  tension, durée à spécifier).
+- Cycle B (ST1) : critère sur la semelle et les jonctions seulement. Avec la norme
+  (hors tension pendant la montée), le maximum est en général le régime établi à
+  T_test ; l'option `powered_ramp` (sous tension pendant la montée) est plus sévère.
+- Intérieur du boîtier : suit l'ambiante avec un écart fixe. Module prévu pour une
+  mécanique fermée : volume d'air interne (boîte moins équipements), dimensions
+  L × l × h (faces verticales et horizontales distinguées), faces qui ne dissipent pas
+  (dessus d'un équipement sous caisse), pertes dissipées dans l'air interne, matière du
+  boîtier, peinture et couleur.
 - Transitoire en convection naturelle : h change à chaque pas, donc l'opérateur est
   refactorisé presque à chaque pas (environ 8 ms) ; 30 min au pas d'1 s : 15 s.
 - Échange intérieur par la face de montage seulement : ni le dessus des boîtiers, ni
